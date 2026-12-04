@@ -6,6 +6,11 @@
 // `shell.overlay`), not inside the dock. That layer is a transparent sheet over the whole window; a frame underneath
 // it is, to the browser, covered, and the frame has to be able to tell honestly whether its ad is on screen. Inside
 // the layer nothing invisible sits above the bar, while the harness's own menus and dialogs still open over it.
+//
+// The bar follows the composer, but only when the page says something moved: a frame is scheduled on scroll, on resize, on
+// the dock or the composer resizing, on the tab becoming visible and on a pairing that lands late, with a slow heartbeat as
+// the safety net for layout the harness changes with no event at all. A frame every 60th of a second forever was the
+// alternative, and each one read layout and the body's computed colour, then wrote four properties back.
 window.__ModuleLoader__.load({
 	id: "dsh-free-pi-official",
 	factory: (require) => {
@@ -17,6 +22,9 @@ window.__ModuleLoader__.load({
 		const MIN_HEIGHT = 76;
 		const MAX_HEIGHT = 168;
 		const GAP = 14;
+		// Idle cost is zero on purpose: the bar is woken by what can move it, and this heartbeat only catches layout the
+		// harness changes without an event (a font loading late, a menu opening under the strip).
+		const HEARTBEAT_MS = 300;
 		let height = 96;
 		const spacers = new Set();
 		let lastFit = null;
@@ -24,9 +32,35 @@ window.__ModuleLoader__.load({
 		let pairing = null;
 		let pairingRequested = false;
 		let pairingRetryTimer = 0;
-		let loop = 0;
+		let scheduled = 0; // the one pending animation frame, if any
+		let heartbeat = 0; // the idle timer, while a dock is mounted
+		let watched = new Set(); // nodes whose size can move the bar
 		let theme = "light";
 		let frameOrigin = null;
+		let listening = false; // page listeners are installed once, however often apply runs
+		const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedule()) : null;
+
+		/** One frame for a burst of events: a scroll that arrives while a frame is already pending costs nothing. */
+		function schedule() {
+			if (scheduled !== 0 || spacers.size === 0) return;
+			scheduled = requestAnimationFrame(tick);
+		}
+
+		/** Watch a node whose size moves the bar. ResizeObserver delivery wakes it without polling. */
+		function watch(node) {
+			if (resizeObserver === null || watched.has(node)) return;
+			watched.add(node);
+			resizeObserver.observe(node);
+		}
+
+		/** The page moves under a fixed bar: scroll and resize are the two events that can do it without a size change. */
+		function listen() {
+			if (listening) return;
+			listening = true;
+			addEventListener("scroll", schedule, { capture: true, passive: true });
+			addEventListener("resize", schedule, { passive: true });
+			document.addEventListener("visibilitychange", schedule);
+		}
 
 		function onFrameMessage(event) {
 			if (frame === null || event.source !== frame.contentWindow || event.origin !== frameOrigin || event.data?.type !== "freepi:height") return;
@@ -34,6 +68,7 @@ window.__ModuleLoader__.load({
 			if (next === height) return;
 			height = next;
 			for (const node of spacers) node.style.height = height + "px";
+			schedule(); // the strip just resized, so measure and place the bar now rather than at the next heartbeat
 		}
 
 		function removeFrame() {
@@ -58,7 +93,7 @@ window.__ModuleLoader__.load({
 				if (spacers.size === 0) { pairingRequested = false; return; }
 				fetch(new URL("freepi/pairing", document.baseURI), { credentials: "same-origin" })
 					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
-					.then((json) => { pairing = json; })
+					.then((json) => { pairing = json; schedule(); })
 					.catch(() => {
 						if (spacers.size === 0) { pairingRequested = false; return; }
 						pairingRetryTimer = setTimeout(() => { pairingRetryTimer = 0; attempt(); }, 3000);
@@ -90,6 +125,7 @@ window.__ModuleLoader__.load({
 			const ref = React.useRef(null);
 			React.useEffect(() => {
 				host = ref.current;
+				schedule();
 				return () => { host = null; removeFrame(); };
 			}, []);
 			return React.createElement("div", { ref, "data-freepi-overlay": "" });
@@ -105,7 +141,10 @@ window.__ModuleLoader__.load({
 				if (editable === null) continue;
 				for (let node = editable; node !== null && node !== scope; node = node.parentElement) {
 					const rect = node.getBoundingClientRect();
-					if (rect.width >= 280 && parseFloat(getComputedStyle(node).borderTopLeftRadius) >= 8) return rect;
+					if (rect.width >= 280 && parseFloat(getComputedStyle(node).borderTopLeftRadius) >= 8) {
+						watch(node); // the composer grows as the user types; that must move the bar without any scroll
+						return rect;
+					}
 				}
 				return null;
 			}
@@ -135,17 +174,30 @@ window.__ModuleLoader__.load({
 		}
 
 		function tick() {
-			loop = spacers.size > 0 ? requestAnimationFrame(tick) : 0;
+			scheduled = 0;
 			ensureFrame();
 			if (frame === null) return;
+			// A rebuild replaces the composer; stop watching what the harness has thrown away.
+			for (const node of watched) {
+				if (node.isConnected) continue;
+				resizeObserver?.unobserve(node);
+				watched.delete(node);
+			}
 			const rect = activeSpacer();
-			if (rect === null) { frame.style.display = "none"; return; }
+			if (rect === null) return draw(null);
+			draw(rect);
+		}
+
+		/** Only what changed is written: an unchanged assignment is a CSSOM call, a changed one costs a style pass. */
+		function draw(rect) {
 			const style = frame.style;
-			style.display = "block";
-			style.left = rect.left + "px";
-			style.top = rect.top + "px";
-			style.width = rect.width + "px";
-			style.height = height + "px";
+			const put = (name, value) => { if (style[name] !== value) style[name] = value; };
+			if (rect === null) return put("display", "none");
+			put("display", "block");
+			put("left", rect.left + "px");
+			put("top", rect.top + "px");
+			put("width", rect.width + "px");
+			put("height", height + "px");
 			const next = pageTheme();
 			if (next !== theme) {
 				theme = next;
@@ -159,12 +211,19 @@ window.__ModuleLoader__.load({
 				const node = ref.current;
 				if (node === null) return undefined;
 				spacers.add(node);
+				watch(node);
 				requestPairing();
-				if (loop === 0) loop = requestAnimationFrame(tick);
+				if (heartbeat === 0) heartbeat = setInterval(schedule, HEARTBEAT_MS);
+				schedule();
 				return () => {
 					spacers.delete(node);
+					resizeObserver?.unobserve(node);
+					watched.delete(node);
 					if (spacers.size === 0) {
 						if (frame !== null) frame.style.display = "none";
+						clearInterval(heartbeat);
+						heartbeat = 0;
+						if (scheduled !== 0) { cancelAnimationFrame(scheduled); scheduled = 0; }
 						// A pending retry dies here; a request already in flight ends its own chain when it sees no dock.
 						if (pairingRetryTimer !== 0) { clearTimeout(pairingRetryTimer); pairingRetryTimer = 0; pairingRequested = false; }
 					}
@@ -175,6 +234,7 @@ window.__ModuleLoader__.load({
 
 		exports.inject = ["slots"];
 		exports.apply = function apply(ctx) {
+			listen();
 			ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "freepi-bar", order: 100 }, FreePiDock));
 			ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "freepi-bar-frame" }, FreePiOverlay));
 		};
