@@ -6,6 +6,11 @@
 // `shell.overlay`), not inside the dock. That layer is a transparent sheet over the whole window; a frame underneath
 // it is, to the browser, covered, and the frame has to be able to tell honestly whether its ad is on screen. Inside
 // the layer nothing invisible sits above the bar, while the harness's own menus and dialogs still open over it.
+//
+// A frame that sees itself hidden says so, the server's verdict turns against the install, and that verdict can stop the
+// ad loop asking again. So the bar is never blinked out for a transient reason: a composer rebuild holds it at its last
+// place for a moment, and a bar that really was hidden comes back as a fresh frame, which restarts the ad loop instead of
+// inheriting a stuck one.
 window.__ModuleLoader__.load({
 	id: "dsh-free-pi-official",
 	factory: (require) => {
@@ -17,9 +22,15 @@ window.__ModuleLoader__.load({
 		const MIN_HEIGHT = 76;
 		const MAX_HEIGHT = 168;
 		const GAP = 14;
+		// How long the bar may sit at its last place while the dock cannot be measured. A composer rebuild is over well
+		// inside this; a real absence is not.
+		const BLINK_MS = 1200;
 		let height = 96;
 		const spacers = new Set();
 		let lastFit = null;
+		let lastRect = null;
+		let hidden = false;
+		let missedSince = 0;
 		let frame = null;
 		let pairing = null;
 		let pairingRequested = false;
@@ -135,11 +146,42 @@ window.__ModuleLoader__.load({
 		}
 
 		function tick() {
-			loop = spacers.size > 0 ? requestAnimationFrame(tick) : 0;
+			// Keep measuring while a bar is up and visible, so a dock that returns is seen even though it was unmounted for a
+			// moment.
+			loop = spacers.size > 0 || (frame !== null && !hidden) ? requestAnimationFrame(tick) : 0;
 			ensureFrame();
 			if (frame === null) return;
 			const rect = activeSpacer();
-			if (rect === null) { frame.style.display = "none"; return; }
+			if (rect === null) {
+				// No dock to measure: a rebuild in flight, or the bar is really gone. Hold it where it was through the gap so
+				// the frame keeps reporting itself visible, then hide it for real.
+				const now = Date.now();
+				if (missedSince === 0) missedSince = now;
+				if (lastRect !== null && now - missedSince < BLINK_MS) {
+					if (!hidden) draw(lastRect);
+					return;
+				}
+				if (!hidden) {
+					hidden = true;
+					frame.style.display = "none";
+				}
+				return;
+			}
+			missedSince = 0;
+			if (hidden) {
+				// The bar was hidden and is back. A frame that saw itself hidden can be stuck: its ad loop will not ask again
+				// while the server's last verdict stands, and a fresh page inside it is the only lever from here.
+				hidden = false;
+				removeFrame();
+				ensureFrame();
+				if (frame === null) return;
+			}
+			draw(rect);
+		}
+
+		function draw(rect) {
+			if (frame === null) return;
+			lastRect = rect;
 			const style = frame.style;
 			style.display = "block";
 			style.left = rect.left + "px";
@@ -163,8 +205,9 @@ window.__ModuleLoader__.load({
 				if (loop === 0) loop = requestAnimationFrame(tick);
 				return () => {
 					spacers.delete(node);
+					// The bar stays up for the blink gap; tick hides it if no dock comes back, so a composer rebuild never
+					// blinks it out.
 					if (spacers.size === 0) {
-						if (frame !== null) frame.style.display = "none";
 						// A pending retry dies here; a request already in flight ends its own chain when it sees no dock.
 						if (pairingRetryTimer !== 0) { clearTimeout(pairingRetryTimer); pairingRetryTimer = 0; pairingRequested = false; }
 					}
@@ -176,7 +219,9 @@ window.__ModuleLoader__.load({
 		exports.inject = ["slots"];
 		exports.apply = function apply(ctx) {
 			ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "freepi-bar", order: 100 }, FreePiDock));
-			ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "freepi-bar-frame" }, FreePiOverlay));
+			// Explicit order: slot rows default to 0 and are painted in that order, so the bar sits under every one of the
+			// harness's own overlays (menus, dialogs) instead of racing them for the top.
+			ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "freepi-bar-frame", order: -1 }, FreePiOverlay));
 		};
 		return module.exports;
 	}
